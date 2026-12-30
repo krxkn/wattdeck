@@ -12,6 +12,11 @@ Built with `eframe`/`egui` (`glow`) so it ships as a tiny standalone binary (~5.
 
 Because WattDeck writes directly to **native Linux firmware / ACPI / EC interfaces**, hardware and BIOS settings stay **consistent across Windows and Linux dual-boot sessions**.
 
+<p align="center">
+  <img src="assets/screenshot-top.png" width="49%" alt="WattDeck — Battery & Charging and Performance & Thermal">
+  <img src="assets/screenshot-bottom.png" width="49%" alt="WattDeck — Hardware and System">
+</p>
+
 ---
 
 ## Tested Hardware
