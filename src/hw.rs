@@ -1,8 +1,10 @@
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 extern "C" {
     fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
@@ -45,7 +47,6 @@ pub struct BoostState {
 #[derive(Clone, Debug, Default)]
 pub struct HwSnapshot {
     pub model: String,
-    #[allow(dead_code)]
     pub vendor: String,
     pub cpu_temp_c: Option<f32>,
     pub battery: BatteryState,
@@ -258,6 +259,15 @@ fn read_battery() -> BatteryState {
     bs
 }
 
+fn cpu_index(path: &Path) -> u32 {
+    path.ancestors()
+        .find_map(|p| {
+            let name = p.file_name()?.to_str()?;
+            name.strip_prefix("cpu")?.parse::<u32>().ok()
+        })
+        .unwrap_or(u32::MAX)
+}
+
 fn find_epp_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") else {
@@ -267,7 +277,7 @@ fn find_epp_paths() -> Vec<PathBuf> {
         let Some(name) = e.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !name.starts_with("cpu") || !name[3..].bytes().all(|b| b.is_ascii_digit()) {
+        if !name.starts_with("cpu") || name.len() == 3 || !name[3..].bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
         let p = e.join("cpufreq/energy_performance_preference");
@@ -275,7 +285,7 @@ fn find_epp_paths() -> Vec<PathBuf> {
             out.push(p);
         }
     }
-    out.sort();
+    out.sort_by_key(|p| cpu_index(p));
     out
 }
 
@@ -307,7 +317,8 @@ fn find_touchpad_inhibit_paths() -> Vec<PathBuf> {
             direct.push(inhibit);
             if let Ok(canon) = fs::canonicalize(p) {
                 if let Some(parent) = canon.parent() {
-                    if !parents.contains(&parent.to_path_buf()) {
+                    let is_virtual = parent.to_string_lossy().contains("/virtual/");
+                    if !is_virtual && !parents.contains(&parent.to_path_buf()) {
                         parents.push(parent.to_path_buf());
                     }
                 }
@@ -403,7 +414,27 @@ fn find_tablet_switch() -> (Option<String>, Option<TabletState>) {
     (None, None)
 }
 
+pub fn is_valid_admin_group(group: &str) -> bool {
+    matches!(group, "wheel" | "sudo" | "adm")
+}
+
+fn validate_sysfs_path(path: &Path) -> Result<(), String> {
+    if !path.starts_with("/sys/") {
+        return Err(format!("Refusing to access non-sysfs path: {}", path.display()));
+    }
+    Ok(())
+}
+
+fn validate_sysfs_value(value: &str) -> Result<String, String> {
+    let val = value.trim();
+    if val.is_empty() || val.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+        return Err("Invalid sysfs value.".to_string());
+    }
+    Ok(val.to_string())
+}
+
 pub fn read_privileged(path: &Path) -> Result<String, String> {
+    validate_sysfs_path(path)?;
     if let Ok(s) = fs::read_to_string(path) {
         return Ok(s.trim().to_string());
     }
@@ -438,8 +469,19 @@ fn command_exists(bin: &str) -> bool {
     };
     std::env::split_paths(&path_var).any(|dir| {
         let candidate = dir.join(bin);
-        candidate.is_file()
+        fs::metadata(&candidate)
+            .map_or(false, |m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
     })
+}
+
+fn cached_admin_group() -> &'static str {
+    static GROUP: OnceLock<String> = OnceLock::new();
+    GROUP.get_or_init(detect_admin_group).as_str()
+}
+
+fn cached_is_nixos() -> bool {
+    static IS_NIXOS: OnceLock<bool> = OnceLock::new();
+    *IS_NIXOS.get_or_init(|| Path::new("/etc/NIXOS").exists())
 }
 
 pub fn collect_snapshot() -> HwSnapshot {
@@ -592,13 +634,15 @@ pub fn collect_snapshot() -> HwSnapshot {
         tablet_state,
         has_fwupdmgr: command_exists("fwupdmgr"),
         rules_installed: Path::new("/etc/udev/rules.d/99-wattdeck.rules").exists(),
-        admin_group: detect_admin_group(),
-        is_nixos: Path::new("/etc/NIXOS").exists(),
+        admin_group: cached_admin_group().to_string(),
+        is_nixos: cached_is_nixos(),
     }
 }
 
 pub fn write_sysfs(path: &Path, value: &str) -> Result<(), String> {
-    let payload = format!("{}\n", value.trim());
+    validate_sysfs_path(path)?;
+    let val = validate_sysfs_value(value)?;
+    let payload = format!("{val}\n");
     if fs::write(path, &payload).is_ok() {
         return Ok(());
     }
@@ -639,10 +683,11 @@ pub fn write_sysfs(path: &Path, value: &str) -> Result<(), String> {
 }
 
 pub fn write_sysfs_batch(paths: &[PathBuf], value: &str) -> Result<(), String> {
-    let val = value.trim();
+    let val = validate_sysfs_value(value)?;
     let payload = format!("{val}\n");
     let mut remaining = Vec::new();
     for p in paths {
+        validate_sysfs_path(p)?;
         if fs::write(p, &payload).is_err() {
             remaining.push(p);
         }
@@ -656,19 +701,24 @@ pub fn write_sysfs_batch(paths: &[PathBuf], value: &str) -> Result<(), String> {
     } else if command_exists("sudo") {
         "sudo"
     } else {
-        return Err("Permission denied writing CPU EPP sysfs files".to_string());
+        return Err("Permission denied writing sysfs files.".to_string());
     };
 
-    let quoted: Vec<String> = remaining
-        .iter()
-        .map(|p| format!("'{}'", p.display().to_string().replace('\'', "'\\''")))
-        .collect();
-    let script = format!("printf '%s\\n' '{}' | tee {} >/dev/null", val, quoted.join(" "));
-    let output = Command::new(priv_bin)
-        .args(["sh", "-c", &script])
+    let mut child = Command::new(priv_bin)
+        .arg("tee")
+        .args(&remaining)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|e| format!("Failed to run {priv_bin}: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload.as_bytes());
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed waiting for {priv_bin}: {e}"))?;
 
     if output.status.success() {
         Ok(())
@@ -740,45 +790,58 @@ pub fn detect_admin_group() -> String {
     "wheel".to_string()
 }
 
-pub fn build_udev_rules(group: &str) -> String {
-    format!(
+pub fn build_udev_rules(group: &str) -> Result<String, String> {
+    if !is_valid_admin_group(group) {
+        return Err(format!("Refusing unsupported admin group: {group}"));
+    }
+    // Zero '$' shell variables: systemd-udevd treats unescaped '$' in RUN+= as a substitution token.
+    // Explicit PATH ensures chgrp/chmod/find work under udev's minimal execution environment.
+    // Optional attribute checks use if/then/fi so missing files exit 0 without log noise.
+    let path_env = "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin";
+    Ok(format!(
         r#"# /etc/udev/rules.d/99-wattdeck.rules
 # Generated by WattDeck for passwordless laptop hardware controls ('{group}' group)
 
 # IdeaPad / Yoga / Legion ACPI attributes
-SUBSYSTEM=="platform", DRIVER=="ideapad_acpi|ideapad_laptop", ACTION=="add|change", RUN+="/bin/sh -c 'for f in conservation_mode fn_lock usb_charging camera_power; do [ -e /sys%p/$f ] && chgrp {group} /sys%p/$f && chmod 0664 /sys%p/$f; done'"
+SUBSYSTEM=="platform", DRIVER=="ideapad_acpi|ideapad_laptop", ACTION=="add|change", RUN+="/bin/sh -c '{path_env}; if [ -e /sys%p/conservation_mode ]; then chgrp {group} /sys%p/conservation_mode && chmod 0664 /sys%p/conservation_mode; fi'"
+SUBSYSTEM=="platform", DRIVER=="ideapad_acpi|ideapad_laptop", ACTION=="add|change", RUN+="/bin/sh -c '{path_env}; if [ -e /sys%p/fn_lock ]; then chgrp {group} /sys%p/fn_lock && chmod 0664 /sys%p/fn_lock; fi'"
+SUBSYSTEM=="platform", DRIVER=="ideapad_acpi|ideapad_laptop", ACTION=="add|change", RUN+="/bin/sh -c '{path_env}; if [ -e /sys%p/usb_charging ]; then chgrp {group} /sys%p/usb_charging && chmod 0664 /sys%p/usb_charging; fi'"
+SUBSYSTEM=="platform", DRIVER=="ideapad_acpi|ideapad_laptop", ACTION=="add|change", RUN+="/bin/sh -c '{path_env}; if [ -e /sys%p/camera_power ]; then chgrp {group} /sys%p/camera_power && chmod 0664 /sys%p/camera_power; fi'"
 
 # Battery charge thresholds & charge_types (ThinkPad, ASUS, Framework, Lenovo, etc.)
-SUBSYSTEM=="power_supply", KERNEL=="BAT*", ACTION=="add|change", RUN+="/bin/sh -c 'for f in charge_control_end_threshold charge_control_start_threshold charge_types; do [ -e /sys%p/$f ] && chgrp {group} /sys%p/$f && chmod 0664 /sys%p/$f; done'"
+SUBSYSTEM=="power_supply", KERNEL=="BAT*", ACTION=="add|change", RUN+="/bin/sh -c '{path_env}; if [ -e /sys%p/charge_control_end_threshold ]; then chgrp {group} /sys%p/charge_control_end_threshold && chmod 0664 /sys%p/charge_control_end_threshold; fi'"
+SUBSYSTEM=="power_supply", KERNEL=="BAT*", ACTION=="add|change", RUN+="/bin/sh -c '{path_env}; if [ -e /sys%p/charge_control_start_threshold ]; then chgrp {group} /sys%p/charge_control_start_threshold && chmod 0664 /sys%p/charge_control_start_threshold; fi'"
+SUBSYSTEM=="power_supply", KERNEL=="BAT*", ACTION=="add|change", RUN+="/bin/sh -c '{path_env}; if [ -e /sys%p/charge_types ]; then chgrp {group} /sys%p/charge_types && chmod 0664 /sys%p/charge_types; fi'"
 
 # ACPI platform profile
-SUBSYSTEM=="platform-profile", ACTION=="add|change", RUN+="/bin/sh -c '[ -e /sys%p/profile ] && chgrp {group} /sys%p/profile && chmod 0664 /sys%p/profile; [ -e /sys/firmware/acpi/platform_profile ] && chgrp {group} /sys/firmware/acpi/platform_profile && chmod 0664 /sys/firmware/acpi/platform_profile'"
+SUBSYSTEM=="platform-profile", ACTION=="add|change", RUN+="/bin/sh -c '{path_env}; if [ -e /sys%p/profile ]; then chgrp {group} /sys%p/profile && chmod 0664 /sys%p/profile; fi; if [ -e /sys/firmware/acpi/platform_profile ]; then chgrp {group} /sys/firmware/acpi/platform_profile && chmod 0664 /sys/firmware/acpi/platform_profile; fi'"
 
 # Keyboard backlight & Fn-Lock LEDs
-SUBSYSTEM=="leds", KERNEL=="*::kbd_backlight", ACTION=="add|change", RUN+="/bin/sh -c '[ -e /sys%p/brightness ] && chgrp {group} /sys%p/brightness && chmod 0664 /sys%p/brightness'"
-SUBSYSTEM=="leds", KERNEL=="*::fnlock", ACTION=="add|change", RUN+="/bin/sh -c '[ -e /sys%p/brightness ] && chgrp {group} /sys%p/brightness && chmod 0664 /sys%p/brightness'"
+SUBSYSTEM=="leds", KERNEL=="*::kbd_backlight", ACTION=="add|change", RUN+="/bin/sh -c '{path_env}; if [ -e /sys%p/brightness ]; then chgrp {group} /sys%p/brightness && chmod 0664 /sys%p/brightness; fi'"
+SUBSYSTEM=="leds", KERNEL=="*::fnlock", ACTION=="add|change", RUN+="/bin/sh -c '{path_env}; if [ -e /sys%p/brightness ]; then chgrp {group} /sys%p/brightness && chmod 0664 /sys%p/brightness; fi'"
 
 # CPU cpufreq turbo boost & EPP
-SUBSYSTEM=="cpu", ACTION=="add|change", RUN+="/bin/sh -c 'for f in /sys%p/cpufreq/energy_performance_preference /sys/devices/system/cpu/cpufreq/boost /sys/devices/system/cpu/intel_pstate/no_turbo; do [ -e $f ] && chgrp {group} $f && chmod 0664 $f; done'"
+SUBSYSTEM=="cpu", ACTION=="add|change", RUN+="/bin/sh -c '{path_env}; if [ -e /sys%p/cpufreq/energy_performance_preference ]; then chgrp {group} /sys%p/cpufreq/energy_performance_preference && chmod 0664 /sys%p/cpufreq/energy_performance_preference; fi; if [ -e /sys/devices/system/cpu/cpufreq/boost ]; then chgrp {group} /sys/devices/system/cpu/cpufreq/boost && chmod 0664 /sys/devices/system/cpu/cpufreq/boost; fi; if [ -e /sys/devices/system/cpu/intel_pstate/no_turbo ]; then chgrp {group} /sys/devices/system/cpu/intel_pstate/no_turbo && chmod 0664 /sys/devices/system/cpu/intel_pstate/no_turbo; fi'"
 
 # 2-in-1 Tablet Mode sensor switch (active desktop user + '{group}' group)
-KERNEL=="event*", SUBSYSTEM=="input", ATTRS{{name}}=="*Tablet Mode*", TAG+="uaccess", MODE="0664", GROUP="{group}"
-KERNEL=="event*", SUBSYSTEM=="input", ATTRS{{name}}=="*tablet mode*", TAG+="uaccess", MODE="0664", GROUP="{group}"
-KERNEL=="event*", SUBSYSTEM=="input", ATTRS{{name}}=="*tabletmode*", TAG+="uaccess", MODE="0664", GROUP="{group}"
-KERNEL=="event*", SUBSYSTEM=="input", ATTRS{{name}}=="*Tablet mode*", TAG+="uaccess", MODE="0664", GROUP="{group}"
+KERNEL=="event*", SUBSYSTEM=="input", ATTRS{{name}}=="*Tablet Mode*|*tablet mode*|*tabletmode*|*Tablet mode*", TAG+="uaccess", MODE="0664", GROUP="{group}"
 
 # Built-in touchpad inhibit toggle (works on all Wayland/X11 desktops)
-SUBSYSTEM=="input", KERNEL=="input*", ATTR{{name}}=="*Touchpad*", ACTION=="add|change", RUN+="/bin/sh -c 'for f in /sys%p/../input*/inhibited; do [ -e $f ] && chgrp {group} $f && chmod 0664 $f; done'"
-SUBSYSTEM=="input", KERNEL=="input*", ATTR{{name}}=="*touchpad*", ACTION=="add|change", RUN+="/bin/sh -c 'for f in /sys%p/../input*/inhibited; do [ -e $f ] && chgrp {group} $f && chmod 0664 $f; done'"
+SUBSYSTEM=="input", KERNEL=="input*", ATTR{{name}}=="*Touchpad*|*touchpad*", DEVPATH!="*/virtual/*", ACTION=="add|change", RUN+="/bin/sh -c '{path_env}; if [ -d /sys%p/.. ]; then find /sys%p/.. -mindepth 2 -maxdepth 2 -name inhibited -exec chgrp {group} {{}} + -exec chmod 0664 {{}} +; fi'"
 
 # Allowlisted think-lmi firmware attributes (never boot/security settings)
-SUBSYSTEM=="firmware-attributes", ACTION=="add|change", RUN+="/bin/sh -c 'for a in FlipBoot ChargeInBattery FoolProofFnCtrl; do f=/sys/class/firmware-attributes/thinklmi/attributes/$a/current_value; [ -e $f ] && chgrp {group} $f && chmod 0664 $f; done'"
+SUBSYSTEM=="firmware-attributes", ACTION=="add|change", RUN+="/bin/sh -c '{path_env}; if [ -e /sys/class/firmware-attributes/thinklmi/attributes/FlipBoot/current_value ]; then chgrp {group} /sys/class/firmware-attributes/thinklmi/attributes/FlipBoot/current_value && chmod 0664 /sys/class/firmware-attributes/thinklmi/attributes/FlipBoot/current_value; fi'"
+SUBSYSTEM=="firmware-attributes", ACTION=="add|change", RUN+="/bin/sh -c '{path_env}; if [ -e /sys/class/firmware-attributes/thinklmi/attributes/ChargeInBattery/current_value ]; then chgrp {group} /sys/class/firmware-attributes/thinklmi/attributes/ChargeInBattery/current_value && chmod 0664 /sys/class/firmware-attributes/thinklmi/attributes/ChargeInBattery/current_value; fi'"
+SUBSYSTEM=="firmware-attributes", ACTION=="add|change", RUN+="/bin/sh -c '{path_env}; if [ -e /sys/class/firmware-attributes/thinklmi/attributes/FoolProofFnCtrl/current_value ]; then chgrp {group} /sys/class/firmware-attributes/thinklmi/attributes/FoolProofFnCtrl/current_value && chmod 0664 /sys/class/firmware-attributes/thinklmi/attributes/FoolProofFnCtrl/current_value; fi'"
 "#
-    )
+    ))
 }
 
-pub fn build_tmpfiles_conf(group: &str) -> String {
-    format!(
+pub fn build_tmpfiles_conf(group: &str) -> Result<String, String> {
+    if !is_valid_admin_group(group) {
+        return Err(format!("Refusing unsupported admin group: {group}"));
+    }
+    Ok(format!(
         r#"# /etc/tmpfiles.d/wattdeck.conf
 # Generated by WattDeck for passwordless laptop hardware controls ('{group}' group)
 z /sys/bus/platform/drivers/ideapad_acpi/*/conservation_mode 0664 root {group} -
@@ -803,10 +866,13 @@ z /sys/class/firmware-attributes/thinklmi/attributes/FlipBoot/current_value 0664
 z /sys/class/firmware-attributes/thinklmi/attributes/ChargeInBattery/current_value 0664 root {group} -
 z /sys/class/firmware-attributes/thinklmi/attributes/FoolProofFnCtrl/current_value 0664 root {group} -
 "#
-    )
+    ))
 }
 
 pub fn install_udev_rules(group: &str) -> Result<(), String> {
+    if !is_valid_admin_group(group) {
+        return Err(format!("Unsupported admin group '{group}'."));
+    }
     let priv_bin = if command_exists("pkexec") {
         "pkexec"
     } else if command_exists("sudo") {
@@ -815,15 +881,18 @@ pub fn install_udev_rules(group: &str) -> Result<(), String> {
         return Err("Neither pkexec nor sudo found.".to_string());
     };
 
-    let udev = build_udev_rules(group);
-    let tmpfiles = build_tmpfiles_conf(group);
+    let udev = build_udev_rules(group)?;
+    let tmpfiles = build_tmpfiles_conf(group)?;
     let script = format!(
         "set -e
+export PATH=\"/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin:$PATH\"
+umask 022
 mkdir -p /etc/udev/rules.d /etc/tmpfiles.d
 cat <<'WATTDECK_UDEV' > /etc/udev/rules.d/99-wattdeck.rules
 {udev}WATTDECK_UDEV
 cat <<'WATTDECK_TMP' > /etc/tmpfiles.d/wattdeck.conf
 {tmpfiles}WATTDECK_TMP
+chmod 0644 /etc/udev/rules.d/99-wattdeck.rules /etc/tmpfiles.d/wattdeck.conf
 if command -v udevadm >/dev/null 2>&1; then
   udevadm control --reload-rules
   udevadm trigger --subsystem-match=platform --subsystem-match=power_supply --subsystem-match=platform-profile --subsystem-match=leds --subsystem-match=cpu --subsystem-match=input --subsystem-match=firmware-attributes || true
@@ -862,6 +931,7 @@ pub fn remove_udev_rules() -> Result<(), String> {
     };
 
     let script = "set -e
+export PATH=\"/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin:$PATH\"
 rm -f /etc/udev/rules.d/99-wattdeck.rules /etc/tmpfiles.d/wattdeck.conf
 if command -v udevadm >/dev/null 2>&1; then
   udevadm control --reload-rules || true
@@ -899,5 +969,92 @@ pub fn check_firmware_updates() -> String {
             }
         }
         Err(e) => format!("Failed to run fwupdmgr: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bracketed_choices_extracts_active_and_all() {
+        let (active, choices) = parse_bracketed_choices("Standard [Long_Life] Fast");
+        assert_eq!(active.as_deref(), Some("Long_Life"));
+        assert_eq!(choices, vec!["Standard", "Long_Life", "Fast"]);
+
+        let (active_none, choices_none) = parse_bracketed_choices("low-power balanced performance");
+        assert_eq!(active_none, None);
+        assert_eq!(choices_none, vec!["low-power", "balanced", "performance"]);
+    }
+
+    #[test]
+    fn valid_admin_group_allowlist() {
+        assert!(is_valid_admin_group("wheel"));
+        assert!(is_valid_admin_group("sudo"));
+        assert!(is_valid_admin_group("adm"));
+        assert!(!is_valid_admin_group("wheel; rm -rf /"));
+        assert!(!is_valid_admin_group("root"));
+        assert!(!is_valid_admin_group(""));
+    }
+
+    #[test]
+    fn udev_rules_have_no_dollar_vars_and_set_path() {
+        let rules = build_udev_rules("wheel").expect("valid group");
+        assert!(!rules.contains('$'), "udev rules must not contain '$' tokens");
+        assert!(rules.contains("PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin"));
+        assert!(rules.contains("DEVPATH!=\"*/virtual/*\""));
+        assert!(rules.contains("GROUP=\"wheel\""));
+    }
+
+    #[test]
+    fn udev_and_tmpfiles_only_allowlist_safe_thinklmi_attrs() {
+        let rules = build_udev_rules("sudo").expect("valid group");
+        let tmp = build_tmpfiles_conf("sudo").expect("valid group");
+        for txt in [&rules, &tmp] {
+            assert!(txt.contains("FlipBoot"));
+            assert!(txt.contains("ChargeInBattery"));
+            assert!(txt.contains("FoolProofFnCtrl"));
+            for forbidden in [
+                "SecureBoot",
+                "BiosBackFlash",
+                "BootOrder",
+                "BootMode",
+                "FastBoot",
+                "AMDSVMTechnology",
+                "fan_mode",
+            ] {
+                assert!(!txt.contains(forbidden), "unexpected attr {forbidden}");
+            }
+        }
+        assert!(build_udev_rules("badgroup").is_err());
+        assert!(build_tmpfiles_conf("badgroup").is_err());
+    }
+
+    #[test]
+    fn sysfs_validation_guards_paths_and_values() {
+        assert!(validate_sysfs_path(Path::new("/sys/class/power_supply/BAT0/charge_types")).is_ok());
+        assert!(validate_sysfs_path(Path::new("/etc/passwd")).is_err());
+        assert!(validate_sysfs_value("balanced").is_ok());
+        assert!(validate_sysfs_value("").is_err());
+        assert!(validate_sysfs_value("1\n2").is_err());
+        assert!(validate_sysfs_value("foo\0bar").is_err());
+    }
+
+    #[test]
+    fn cpu_index_sorts_numerically() {
+        let mut paths = vec![
+            PathBuf::from("/sys/devices/system/cpu/cpu10/cpufreq/energy_performance_preference"),
+            PathBuf::from("/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference"),
+            PathBuf::from("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"),
+        ];
+        paths.sort_by_key(|p| cpu_index(p));
+        assert_eq!(
+            paths[0],
+            PathBuf::from("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")
+        );
+        assert_eq!(
+            paths[1],
+            PathBuf::from("/sys/devices/system/cpu/cpu2/cpufreq/energy_performance_preference")
+        );
     }
 }

@@ -15,7 +15,7 @@ cargo build --release
 cp target/release/wattdeck "$STAGE/wattdeck"
 chmod 755 "$STAGE/wattdeck"
 
-# Make the ELF loader portable across standard glibc Linux distributions (and namiOS /lib64 nix-ld)
+# Make the ELF loader portable across standard glibc Linux distributions
 patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 --remove-rpath "$STAGE/wattdeck"
 
 cp assets/wattdeck.desktop "$STAGE/wattdeck.desktop"
