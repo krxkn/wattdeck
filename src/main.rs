@@ -1,12 +1,31 @@
 mod hw;
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use hw::HwSnapshot;
+use hw::{HwSnapshot, TabletState};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug)]
+enum BiosAttr {
+    FlipBoot,
+    ChargeInBattery,
+    FoolProofFnCtrl,
+}
+
+impl BiosAttr {
+    fn label(self) -> &'static str {
+        match self {
+            BiosAttr::FlipBoot => "Flip to Boot",
+            BiosAttr::ChargeInBattery => "USB Charge on Battery",
+            BiosAttr::FoolProofFnCtrl => "Foolproof Fn Ctrl",
+        }
+    }
+}
+
 enum WorkerMsg {
     ActionDone { ok: bool, message: String },
+    RulesDone { ok: bool, message: String },
+    BiosAttrState(BiosAttr, Result<bool, String>),
     FirmwareResult(String),
 }
 
@@ -15,6 +34,11 @@ struct WattDeckApp {
     last_refresh: Instant,
     threshold_draft: u8,
     threshold_dirty: bool,
+    flip_boot_cached: Option<bool>,
+    charge_in_battery_cached: Option<bool>,
+    foolproof_fn_cached: Option<bool>,
+    bios_busy: bool,
+    rules_busy: bool,
     status_msg: Option<(bool, String, Instant)>,
     firmware_output: Option<String>,
     firmware_loading: bool,
@@ -49,12 +73,20 @@ impl WattDeckApp {
 
         let snap = hw::collect_snapshot();
         let threshold_draft = snap.battery.threshold_pct.unwrap_or(80);
+        let flip_boot_cached = snap.flip_boot_on;
+        let charge_in_battery_cached = snap.charge_in_battery_on;
+        let foolproof_fn_cached = snap.foolproof_fn_on;
         let (tx, rx) = mpsc::channel();
         Self {
             snap,
             last_refresh: Instant::now(),
             threshold_draft,
             threshold_dirty: false,
+            flip_boot_cached,
+            charge_in_battery_cached,
+            foolproof_fn_cached,
+            bios_busy: false,
+            rules_busy: false,
             status_msg: None,
             firmware_output: None,
             firmware_loading: false,
@@ -65,6 +97,15 @@ impl WattDeckApp {
 
     fn refresh(&mut self) {
         self.snap = hw::collect_snapshot();
+        if self.snap.flip_boot_on.is_some() {
+            self.flip_boot_cached = self.snap.flip_boot_on;
+        }
+        if self.snap.charge_in_battery_on.is_some() {
+            self.charge_in_battery_cached = self.snap.charge_in_battery_on;
+        }
+        if self.snap.foolproof_fn_on.is_some() {
+            self.foolproof_fn_cached = self.snap.foolproof_fn_on;
+        }
         if !self.threshold_dirty {
             if let Some(t) = self.snap.battery.threshold_pct {
                 self.threshold_draft = t;
@@ -89,6 +130,93 @@ impl WattDeckApp {
                     ok: false,
                     message: e,
                 },
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
+    fn bios_path(&self, attr: BiosAttr) -> Option<std::path::PathBuf> {
+        match attr {
+            BiosAttr::FlipBoot => self.snap.flip_boot_path.clone(),
+            BiosAttr::ChargeInBattery => self.snap.charge_in_battery_path.clone(),
+            BiosAttr::FoolProofFnCtrl => self.snap.foolproof_fn_path.clone(),
+        }
+    }
+
+    fn run_bios_read(&mut self, ctx: &egui::Context, attr: BiosAttr) {
+        let Some(path) = self.bios_path(attr) else {
+            return;
+        };
+        if self.bios_busy {
+            return;
+        }
+        self.bios_busy = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = hw::read_privileged(&path).map(|s| {
+                let low = s.to_lowercase();
+                low == "enable" || low == "enabled" || low == "1"
+            });
+            let _ = tx.send(WorkerMsg::BiosAttrState(attr, res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn run_bios_set(&mut self, ctx: &egui::Context, attr: BiosAttr, enable: bool) {
+        let Some(path) = self.bios_path(attr) else {
+            return;
+        };
+        if self.bios_busy {
+            return;
+        }
+        self.bios_busy = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let value = if enable { "Enable" } else { "Disable" };
+        std::thread::spawn(move || {
+            let res = hw::write_sysfs(&path, value).map(|_| enable);
+            let _ = tx.send(WorkerMsg::BiosAttrState(attr, res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn run_rules_install(&mut self, ctx: &egui::Context) {
+        if self.rules_busy {
+            return;
+        }
+        self.rules_busy = true;
+        let group = self.snap.admin_group.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let msg = match hw::install_udev_rules(&group) {
+                Ok(()) => WorkerMsg::RulesDone {
+                    ok: true,
+                    message: format!("Passwordless access enabled for group '{group}'"),
+                },
+                Err(e) => WorkerMsg::RulesDone { ok: false, message: e },
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
+    fn run_rules_remove(&mut self, ctx: &egui::Context) {
+        if self.rules_busy {
+            return;
+        }
+        self.rules_busy = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let msg = match hw::remove_udev_rules() {
+                Ok(()) => WorkerMsg::RulesDone {
+                    ok: true,
+                    message: "Passwordless access rules removed".to_string(),
+                },
+                Err(e) => WorkerMsg::RulesDone { ok: false, message: e },
             };
             let _ = tx.send(msg);
             ctx.request_repaint();
@@ -246,6 +374,34 @@ impl eframe::App for WattDeckApp {
                 WorkerMsg::ActionDone { ok, message } => {
                     self.status_msg = Some((ok, message, Instant::now()));
                     self.refresh();
+                }
+                WorkerMsg::RulesDone { ok, message } => {
+                    self.rules_busy = false;
+                    self.status_msg = Some((ok, message, Instant::now()));
+                    self.refresh();
+                }
+                WorkerMsg::BiosAttrState(attr, res) => {
+                    self.bios_busy = false;
+                    match res {
+                        Ok(on) => {
+                            match attr {
+                                BiosAttr::FlipBoot => self.flip_boot_cached = Some(on),
+                                BiosAttr::ChargeInBattery => {
+                                    self.charge_in_battery_cached = Some(on)
+                                }
+                                BiosAttr::FoolProofFnCtrl => self.foolproof_fn_cached = Some(on),
+                            }
+                            let label = format!(
+                                "{}: {}",
+                                attr.label(),
+                                if on { "Enabled" } else { "Disabled" }
+                            );
+                            self.status_msg = Some((true, label, Instant::now()));
+                        }
+                        Err(e) => {
+                            self.status_msg = Some((false, e, Instant::now()));
+                        }
+                    }
                 }
                 WorkerMsg::FirmwareResult(out) => {
                     self.firmware_loading = false;
@@ -489,11 +645,25 @@ impl eframe::App for WattDeckApp {
 
                         if !self.snap.epp_choices.is_empty() && !self.snap.epp_paths.is_empty() {
                             row_divider(ui);
-                            ui.label(
-                                RichText::new("Energy Performance Preference")
-                                    .size(14.0)
-                                    .color(TEXT_PRIMARY),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Energy Performance Preference")
+                                        .size(14.0)
+                                        .color(TEXT_PRIMARY),
+                                );
+                                if let Some(ref gov) = self.snap.scaling_governor {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!("governor: {gov}"))
+                                                    .size(11.0)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        },
+                                    );
+                                }
+                            });
                             ui.add_space(4.0);
                             if let Some(choice) = pill_selector(
                                 ui,
@@ -505,6 +675,19 @@ impl eframe::App for WattDeckApp {
                                 self.run_write(ctx, label, move || {
                                     hw::write_sysfs_batch(&paths, &choice)
                                 });
+                            }
+                            if self.snap.epp_choices.len() == 1
+                                && self.snap.epp_choices[0] == "performance"
+                                && self.snap.scaling_governor.as_deref() == Some("performance")
+                            {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Kernel locks EPP to Performance while Thermal Profile is Performance. Switch to Balanced or Quiet to unlock all modes.",
+                                    )
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                                );
                             }
                         }
                     });
@@ -625,30 +808,154 @@ impl eframe::App for WattDeckApp {
                                 });
                             }
                         }
+
+                        let bios_rows: Vec<(BiosAttr, &str, bool, Option<bool>, bool)> = vec![
+                            (
+                                BiosAttr::FlipBoot,
+                                "Auto power on when opening lid",
+                                self.snap.flip_boot_path.is_some(),
+                                self.flip_boot_cached.or(self.snap.flip_boot_on),
+                                self.snap.flip_boot_readable,
+                            ),
+                            (
+                                BiosAttr::ChargeInBattery,
+                                "Allow Always-On USB charging while on battery",
+                                self.snap.charge_in_battery_path.is_some(),
+                                self.charge_in_battery_cached
+                                    .or(self.snap.charge_in_battery_on),
+                                self.snap.charge_in_battery_readable,
+                            ),
+                            (
+                                BiosAttr::FoolProofFnCtrl,
+                                "Prevent accidental Fn/Ctrl combos on Lenovo keyboards",
+                                self.snap.foolproof_fn_path.is_some(),
+                                self.foolproof_fn_cached.or(self.snap.foolproof_fn_on),
+                                self.snap.foolproof_fn_readable,
+                            ),
+                        ];
+
+                        for (attr, desc, exists, current, readable) in bios_rows {
+                            if !exists {
+                                continue;
+                            }
+                            row_divider(ui);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(attr.label()).size(14.0).color(TEXT_PRIMARY),
+                                    );
+                                    let sub = match current {
+                                        Some(true) => format!("{desc}: Enabled"),
+                                        Some(false) => format!("{desc}: Disabled"),
+                                        None if readable => desc.to_string(),
+                                        None => format!("{desc} (admin needed)"),
+                                    };
+                                    ui.label(RichText::new(sub).size(11.5).color(TEXT_MUTED));
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add_enabled_ui(!self.bios_busy, |ui| {
+                                            if let Some(on) = current {
+                                                let mut state = on;
+                                                if toggle_switch(ui, &mut state).changed() {
+                                                    self.run_bios_set(ctx, attr, state);
+                                                }
+                                            } else {
+                                                if ui.button("Off").clicked() {
+                                                    self.run_bios_set(ctx, attr, false);
+                                                }
+                                                if ui.button("On").clicked() {
+                                                    self.run_bios_set(ctx, attr, true);
+                                                }
+                                                if ui.button("Read").clicked() {
+                                                    self.run_bios_read(ctx, attr);
+                                                }
+                                            }
+                                        });
+                                    },
+                                );
+                            });
+                        }
+
+                        if self.snap.tablet_switch.is_some() {
+                            row_divider(ui);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("2-in-1 Hinge Sensor")
+                                            .size(14.0)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    let state_text = match self.snap.tablet_state {
+                                        Some(TabletState::Laptop) => "Detected — Laptop Mode",
+                                        Some(TabletState::Tablet) => "Detected — Tablet Mode",
+                                        Some(TabletState::PermissionDenied) => {
+                                            "Detected — needs udev/input group for live state"
+                                        }
+                                        None => "Detected",
+                                    };
+                                    ui.label(
+                                        RichText::new(state_text).size(11.5).color(TEXT_MUTED),
+                                    );
+                                });
+                            });
+                        }
                     });
 
                     // System card
                     card(ui, "System", |ui| {
-                        if let Some(ref sw) = self.snap.tablet_switch {
-                            ui.horizontal(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
                                 ui.label(
-                                    RichText::new("2-in-1 Hinge Sensor")
+                                    RichText::new("Passwordless Access")
                                         .size(14.0)
                                         .color(TEXT_PRIMARY),
                                 );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(sw)
-                                                .size(11.5)
-                                                .color(TEXT_MUTED),
-                                        );
-                                    },
-                                );
+                                let sub = if self.snap.is_nixos {
+                                    "NixOS detected — add udev rules declaratively in your Nix config"
+                                        .to_string()
+                                } else if self.snap.rules_installed {
+                                    format!(
+                                        "Enabled for group '{}' (no prompts needed)",
+                                        self.snap.admin_group
+                                    )
+                                } else {
+                                    format!(
+                                        "Install udev rules for group '{}' (one-time admin prompt)",
+                                        self.snap.admin_group
+                                    )
+                                };
+                                ui.label(RichText::new(sub).size(11.5).color(TEXT_MUTED));
                             });
-                            row_divider(ui);
-                        }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let can_click = !self.rules_busy && !self.snap.is_nixos;
+                                    if self.snap.rules_installed {
+                                        if ui
+                                            .add_enabled(can_click, egui::Button::new("Remove"))
+                                            .clicked()
+                                        {
+                                            self.run_rules_remove(ctx);
+                                        }
+                                    } else {
+                                        let label = if self.rules_busy {
+                                            "Applying…"
+                                        } else {
+                                            "Enable"
+                                        };
+                                        if ui
+                                            .add_enabled(can_click, egui::Button::new(label))
+                                            .clicked()
+                                        {
+                                            self.run_rules_install(ctx);
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                        row_divider(ui);
 
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {

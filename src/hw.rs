@@ -1,7 +1,22 @@
-use std::fs;
+use std::fs::{self, File};
 use std::io::Write;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+extern "C" {
+    fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
+}
+
+const SW_TABLET_MODE: usize = 0x01;
+const EVIOCGSW_8: std::ffi::c_ulong = (2 << 30) | (8 << 16) | ((b'E' as std::ffi::c_ulong) << 8) | 0x1b;
+
+#[derive(Clone, Debug)]
+pub enum TabletState {
+    Laptop,
+    Tablet,
+    PermissionDenied,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct BatteryState {
@@ -41,6 +56,7 @@ pub struct HwSnapshot {
     pub epp_paths: Vec<PathBuf>,
     pub epp_active: Option<String>,
     pub epp_choices: Vec<String>,
+    pub scaling_governor: Option<String>,
     pub kbd_path: Option<PathBuf>,
     pub kbd_level: Option<u8>,
     pub kbd_max: u8,
@@ -50,8 +66,21 @@ pub struct HwSnapshot {
     pub usb_charge_on: Option<bool>,
     pub camera_path: Option<PathBuf>,
     pub camera_on: Option<bool>,
+    pub flip_boot_path: Option<PathBuf>,
+    pub flip_boot_on: Option<bool>,
+    pub flip_boot_readable: bool,
+    pub charge_in_battery_path: Option<PathBuf>,
+    pub charge_in_battery_on: Option<bool>,
+    pub charge_in_battery_readable: bool,
+    pub foolproof_fn_path: Option<PathBuf>,
+    pub foolproof_fn_on: Option<bool>,
+    pub foolproof_fn_readable: bool,
     pub tablet_switch: Option<String>,
+    pub tablet_state: Option<TabletState>,
     pub has_fwupdmgr: bool,
+    pub rules_installed: bool,
+    pub admin_group: String,
+    pub is_nixos: bool,
 }
 
 pub fn read_trimmed(path: &Path) -> Option<String> {
@@ -248,8 +277,10 @@ fn find_epp_paths() -> Vec<PathBuf> {
     out
 }
 
-fn find_tablet_switch() -> Option<String> {
-    let entries = fs::read_dir("/sys/class/input").ok()?;
+fn find_tablet_switch() -> (Option<String>, Option<TabletState>) {
+    let Ok(entries) = fs::read_dir("/sys/class/input") else {
+        return (None, None);
+    };
     let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
     paths.sort();
     for p in paths {
@@ -259,14 +290,77 @@ fn find_tablet_switch() -> Option<String> {
         if !fname.starts_with("input") {
             continue;
         }
-        if let Some(name) = read_trimmed(&p.join("name")) {
-            let low = name.to_lowercase();
-            if low.contains("tablet mode") || low.contains("tabletmode") {
-                return Some(name);
+        let Some(name) = read_trimmed(&p.join("name")) else {
+            continue;
+        };
+        let low = name.to_lowercase();
+        if !low.contains("tablet mode") && !low.contains("tabletmode") {
+            continue;
+        }
+        // Find associated event* node and query SW_TABLET_MODE via EVIOCGSW
+        let mut state = None;
+        if let Ok(subs) = fs::read_dir(&p) {
+            for s in subs.filter_map(|e| e.ok().map(|e| e.path())) {
+                let Some(ev_name) = s.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !ev_name.starts_with("event") {
+                    continue;
+                }
+                let dev_path = format!("/dev/input/{ev_name}");
+                match File::open(&dev_path) {
+                    Ok(file) => {
+                        let mut buf = [0u8; 8];
+                        let rc = unsafe { ioctl(file.as_raw_fd(), EVIOCGSW_8, buf.as_mut_ptr()) };
+                        if rc >= 0 {
+                            let is_tablet = (buf[SW_TABLET_MODE / 8] & (1 << (SW_TABLET_MODE % 8))) != 0;
+                            state = Some(if is_tablet {
+                                TabletState::Tablet
+                            } else {
+                                TabletState::Laptop
+                            });
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        state = Some(TabletState::PermissionDenied);
+                    }
+                    Err(_) => {}
+                }
+                break;
             }
         }
+        return (Some(name), state);
     }
-    None
+    (None, None)
+}
+
+pub fn read_privileged(path: &Path) -> Result<String, String> {
+    if let Ok(s) = fs::read_to_string(path) {
+        return Ok(s.trim().to_string());
+    }
+    let priv_bin = if command_exists("pkexec") {
+        "pkexec"
+    } else if command_exists("sudo") {
+        "sudo"
+    } else {
+        return Err(format!("Permission denied reading {}", path.display()));
+    };
+    let output = Command::new(priv_bin)
+        .arg("cat")
+        .arg(path)
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("Failed to run {priv_bin}: {e}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        let msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(if msg.is_empty() {
+            "Authentication canceled or denied.".to_string()
+        } else {
+            msg
+        })
+    }
 }
 
 fn command_exists(bin: &str) -> bool {
@@ -324,6 +418,8 @@ pub fn collect_snapshot() -> HwSnapshot {
     .map(|s| s.split_whitespace().map(|x| x.to_string()).collect())
     .unwrap_or_default();
 
+    let scaling_governor = read_trimmed(Path::new("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"));
+
     let (kbd_path, kbd_level, kbd_max) = match find_led_brightness("kbd_backlight") {
         Some((p, max)) => {
             let lvl = read_u64(&p).map(|v| v.min(255) as u8);
@@ -351,6 +447,34 @@ pub fn collect_snapshot() -> HwSnapshot {
         .and_then(read_trimmed)
         .map(|v| v == "1");
 
+    let read_thinklmi_bool = |attr: &str| -> (Option<PathBuf>, Option<bool>, bool) {
+        let p = PathBuf::from(format!(
+            "/sys/class/firmware-attributes/thinklmi/attributes/{attr}/current_value"
+        ));
+        if !p.exists() {
+            return (None, None, false);
+        }
+        match fs::read_to_string(&p) {
+            Ok(raw) => {
+                let low = raw.trim().to_lowercase();
+                (
+                    Some(p),
+                    Some(low == "enable" || low == "enabled" || low == "1"),
+                    true,
+                )
+            }
+            Err(_) => (Some(p), None, false),
+        }
+    };
+
+    let (flip_boot_path, flip_boot_on, flip_boot_readable) = read_thinklmi_bool("FlipBoot");
+    let (charge_in_battery_path, charge_in_battery_on, charge_in_battery_readable) =
+        read_thinklmi_bool("ChargeInBattery");
+    let (foolproof_fn_path, foolproof_fn_on, foolproof_fn_readable) =
+        read_thinklmi_bool("FoolProofFnCtrl");
+
+    let (tablet_switch, tablet_state) = find_tablet_switch();
+
     HwSnapshot {
         model,
         vendor,
@@ -363,6 +487,7 @@ pub fn collect_snapshot() -> HwSnapshot {
         epp_paths,
         epp_active,
         epp_choices,
+        scaling_governor,
         kbd_path,
         kbd_level,
         kbd_max,
@@ -372,8 +497,21 @@ pub fn collect_snapshot() -> HwSnapshot {
         usb_charge_on,
         camera_path,
         camera_on,
-        tablet_switch: find_tablet_switch(),
+        flip_boot_path,
+        flip_boot_on,
+        flip_boot_readable,
+        charge_in_battery_path,
+        charge_in_battery_on,
+        charge_in_battery_readable,
+        foolproof_fn_path,
+        foolproof_fn_on,
+        foolproof_fn_readable,
+        tablet_switch,
+        tablet_state,
         has_fwupdmgr: command_exists("fwupdmgr"),
+        rules_installed: Path::new("/etc/udev/rules.d/99-wattdeck.rules").exists(),
+        admin_group: detect_admin_group(),
+        is_nixos: Path::new("/etc/NIXOS").exists(),
     }
 }
 
@@ -459,6 +597,205 @@ pub fn write_sysfs_batch(paths: &[PathBuf], value: &str) -> Result<(), String> {
         } else {
             Err(msg)
         }
+    }
+}
+
+pub fn detect_admin_group() -> String {
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            Command::new("id")
+                .arg("-un")
+                .output()
+                .ok()
+                .and_then(|o| o.status.success().then_some(o.stdout))
+                .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let primary_gid = user.as_deref().and_then(|u| {
+        let passwd = fs::read_to_string("/etc/passwd").ok()?;
+        for line in passwd.lines() {
+            let mut cols = line.split(':');
+            if cols.next() == Some(u) {
+                return cols.nth(2).map(|g| g.to_string());
+            }
+        }
+        None
+    });
+
+    let Ok(group_file) = fs::read_to_string("/etc/group") else {
+        return "wheel".to_string();
+    };
+
+    let candidates = ["wheel", "sudo", "adm"];
+    let mut existing = Vec::new();
+    for line in group_file.lines() {
+        let mut cols = line.split(':');
+        let Some(name) = cols.next() else { continue };
+        let _pw = cols.next();
+        let Some(gid) = cols.next() else { continue };
+        let members = cols.next().unwrap_or("");
+        if !candidates.contains(&name) {
+            continue;
+        }
+        existing.push(name.to_string());
+        let is_primary = primary_gid.as_deref() == Some(gid);
+        let is_member = user
+            .as_deref()
+            .map_or(false, |u| members.split(',').any(|m| m.trim() == u));
+        if is_primary || is_member {
+            return name.to_string();
+        }
+    }
+    for c in ["wheel", "sudo"] {
+        if existing.iter().any(|g| g == c) {
+            return c.to_string();
+        }
+    }
+    "wheel".to_string()
+}
+
+pub fn build_udev_rules(group: &str) -> String {
+    format!(
+        r#"# /etc/udev/rules.d/99-wattdeck.rules
+# Generated by WattDeck for passwordless laptop hardware controls ('{group}' group)
+
+# IdeaPad / Yoga / Legion ACPI attributes
+SUBSYSTEM=="platform", DRIVER=="ideapad_acpi|ideapad_laptop", ACTION=="add|change", RUN+="/bin/sh -c 'for f in conservation_mode fn_lock usb_charging camera_power; do [ -e /sys%p/$f ] && chgrp {group} /sys%p/$f && chmod 0664 /sys%p/$f; done'"
+
+# Battery charge thresholds & charge_types (ThinkPad, ASUS, Framework, Lenovo, etc.)
+SUBSYSTEM=="power_supply", KERNEL=="BAT*", ACTION=="add|change", RUN+="/bin/sh -c 'for f in charge_control_end_threshold charge_control_start_threshold charge_types; do [ -e /sys%p/$f ] && chgrp {group} /sys%p/$f && chmod 0664 /sys%p/$f; done'"
+
+# ACPI platform profile
+SUBSYSTEM=="platform-profile", ACTION=="add|change", RUN+="/bin/sh -c '[ -e /sys%p/profile ] && chgrp {group} /sys%p/profile && chmod 0664 /sys%p/profile; [ -e /sys/firmware/acpi/platform_profile ] && chgrp {group} /sys/firmware/acpi/platform_profile && chmod 0664 /sys/firmware/acpi/platform_profile'"
+
+# Keyboard backlight & Fn-Lock LEDs
+SUBSYSTEM=="leds", KERNEL=="*::kbd_backlight", ACTION=="add|change", RUN+="/bin/sh -c '[ -e /sys%p/brightness ] && chgrp {group} /sys%p/brightness && chmod 0664 /sys%p/brightness'"
+SUBSYSTEM=="leds", KERNEL=="*::fnlock", ACTION=="add|change", RUN+="/bin/sh -c '[ -e /sys%p/brightness ] && chgrp {group} /sys%p/brightness && chmod 0664 /sys%p/brightness'"
+
+# CPU cpufreq turbo boost & EPP
+SUBSYSTEM=="cpu", ACTION=="add|change", RUN+="/bin/sh -c 'for f in /sys%p/cpufreq/energy_performance_preference /sys/devices/system/cpu/cpufreq/boost /sys/devices/system/cpu/intel_pstate/no_turbo; do [ -e $f ] && chgrp {group} $f && chmod 0664 $f; done'"
+
+# 2-in-1 Tablet Mode sensor switch (active desktop user + '{group}' group)
+KERNEL=="event*", SUBSYSTEM=="input", ATTRS{{name}}=="*Tablet Mode*", TAG+="uaccess", MODE="0664", GROUP="{group}"
+KERNEL=="event*", SUBSYSTEM=="input", ATTRS{{name}}=="*tablet mode*", TAG+="uaccess", MODE="0664", GROUP="{group}"
+KERNEL=="event*", SUBSYSTEM=="input", ATTRS{{name}}=="*tabletmode*", TAG+="uaccess", MODE="0664", GROUP="{group}"
+KERNEL=="event*", SUBSYSTEM=="input", ATTRS{{name}}=="*Tablet mode*", TAG+="uaccess", MODE="0664", GROUP="{group}"
+
+# Allowlisted think-lmi firmware attributes (never boot/security settings)
+SUBSYSTEM=="firmware-attributes", ACTION=="add|change", RUN+="/bin/sh -c 'for a in FlipBoot ChargeInBattery FoolProofFnCtrl; do f=/sys/class/firmware-attributes/thinklmi/attributes/$a/current_value; [ -e $f ] && chgrp {group} $f && chmod 0664 $f; done'"
+"#
+    )
+}
+
+pub fn build_tmpfiles_conf(group: &str) -> String {
+    format!(
+        r#"# /etc/tmpfiles.d/wattdeck.conf
+# Generated by WattDeck for passwordless laptop hardware controls ('{group}' group)
+z /sys/bus/platform/drivers/ideapad_acpi/*/conservation_mode 0664 root {group} -
+z /sys/bus/platform/drivers/ideapad_acpi/*/fn_lock 0664 root {group} -
+z /sys/bus/platform/drivers/ideapad_acpi/*/usb_charging 0664 root {group} -
+z /sys/bus/platform/drivers/ideapad_acpi/*/camera_power 0664 root {group} -
+z /sys/bus/platform/drivers/ideapad_laptop/*/conservation_mode 0664 root {group} -
+z /sys/bus/platform/drivers/ideapad_laptop/*/fn_lock 0664 root {group} -
+z /sys/bus/platform/drivers/ideapad_laptop/*/usb_charging 0664 root {group} -
+z /sys/bus/platform/drivers/ideapad_laptop/*/camera_power 0664 root {group} -
+z /sys/class/power_supply/BAT*/charge_control_end_threshold 0664 root {group} -
+z /sys/class/power_supply/BAT*/charge_control_start_threshold 0664 root {group} -
+z /sys/class/power_supply/BAT*/charge_types 0664 root {group} -
+z /sys/firmware/acpi/platform_profile 0664 root {group} -
+z /sys/class/platform-profile/platform-profile-*/profile 0664 root {group} -
+z /sys/devices/system/cpu/cpufreq/boost 0664 root {group} -
+z /sys/devices/system/cpu/intel_pstate/no_turbo 0664 root {group} -
+z /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference 0664 root {group} -
+z /sys/class/leds/*kbd_backlight/brightness 0664 root {group} -
+z /sys/class/leds/*fnlock/brightness 0664 root {group} -
+z /sys/class/firmware-attributes/thinklmi/attributes/FlipBoot/current_value 0664 root {group} -
+z /sys/class/firmware-attributes/thinklmi/attributes/ChargeInBattery/current_value 0664 root {group} -
+z /sys/class/firmware-attributes/thinklmi/attributes/FoolProofFnCtrl/current_value 0664 root {group} -
+"#
+    )
+}
+
+pub fn install_udev_rules(group: &str) -> Result<(), String> {
+    let priv_bin = if command_exists("pkexec") {
+        "pkexec"
+    } else if command_exists("sudo") {
+        "sudo"
+    } else {
+        return Err("Neither pkexec nor sudo found.".to_string());
+    };
+
+    let udev = build_udev_rules(group);
+    let tmpfiles = build_tmpfiles_conf(group);
+    let script = format!(
+        "set -e
+mkdir -p /etc/udev/rules.d /etc/tmpfiles.d
+cat <<'WATTDECK_UDEV' > /etc/udev/rules.d/99-wattdeck.rules
+{udev}WATTDECK_UDEV
+cat <<'WATTDECK_TMP' > /etc/tmpfiles.d/wattdeck.conf
+{tmpfiles}WATTDECK_TMP
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm control --reload-rules
+  udevadm trigger --subsystem-match=platform --subsystem-match=power_supply --subsystem-match=platform-profile --subsystem-match=leds --subsystem-match=cpu --subsystem-match=input --subsystem-match=firmware-attributes || true
+fi
+if command -v systemd-tmpfiles >/dev/null 2>&1; then
+  systemd-tmpfiles --create /etc/tmpfiles.d/wattdeck.conf || true
+fi
+"
+    );
+
+    let output = Command::new(priv_bin)
+        .args(["sh", "-c", &script])
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("Failed to run {priv_bin}: {e}"))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(if msg.is_empty() {
+            "Authentication canceled or failed.".to_string()
+        } else {
+            msg
+        })
+    }
+}
+
+pub fn remove_udev_rules() -> Result<(), String> {
+    let priv_bin = if command_exists("pkexec") {
+        "pkexec"
+    } else if command_exists("sudo") {
+        "sudo"
+    } else {
+        return Err("Neither pkexec nor sudo found.".to_string());
+    };
+
+    let script = "set -e
+rm -f /etc/udev/rules.d/99-wattdeck.rules /etc/tmpfiles.d/wattdeck.conf
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm control --reload-rules || true
+fi
+";
+    let output = Command::new(priv_bin)
+        .args(["sh", "-c", script])
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("Failed to run {priv_bin}: {e}"))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(if msg.is_empty() {
+            "Authentication canceled or failed.".to_string()
+        } else {
+            msg
+        })
     }
 }
 

@@ -22,3 +22,6 @@ KERNEL=="event*", SUBSYSTEM=="input", ATTRS{name}=="*Tablet Mode*", MODE="0664",
 KERNEL=="event*", SUBSYSTEM=="input", ATTRS{name}=="*tablet mode*", MODE="0664", GROUP="sudo"
 KERNEL=="event*", SUBSYSTEM=="input", ATTRS{name}=="*tabletmode*", MODE="0664", GROUP="sudo"
 KERNEL=="event*", SUBSYSTEM=="input", ATTRS{name}=="*Tablet mode*", MODE="0664", GROUP="sudo"
+
+# Firmware Attributes (Flip to Boot, USB Charge on Battery, Foolproof Fn Ctrl via think-lmi)
+SUBSYSTEM=="firmware-attributes", ACTION=="add|change", RUN+="/bin/sh -c 'for a in FlipBoot ChargeInBattery FoolProofFnCtrl; do f=/sys/class/firmware-attributes/thinklmi/attributes/$a/current_value; [ -e $f ] && chgrp sudo $f && chmod 0664 $f; done'"
