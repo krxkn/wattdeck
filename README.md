@@ -1,8 +1,14 @@
-# WattDeck
+<h1 align="center">
+  <img src="assets/wattdeck.svg" width="128" height="128" alt="WattDeck logo"><br>
+  WattDeck
+</h1>
 
+<h4 align="center">Lightweight, native Rust alternative to Lenovo Vantage for Linux</h4>
+
+> [!WARNING]
 > **Status: Alpha / Experimental** — WattDeck is under active development. It has currently been tested on a single laptop model only (see [Tested Hardware](#tested-hardware)).
 
-A lightweight, **Rust-based native alternative to Lenovo Vantage** for Linux. Built with `eframe`/`egui` (`glow`) so it ships as a tiny standalone binary (~5.5 MB binary, ~2.5 MB `.tar.gz`, ~3.2 MB `.AppImage`) with no Python, GTK, or heavy runtime bundle.
+Built with `eframe`/`egui` (`glow`) so it ships as a tiny standalone binary (~5.5 MB binary, ~2.5 MB `.tar.gz`, ~3.2 MB `.AppImage`) with no Python, GTK, or heavy runtime bundle.
 
 Because WattDeck writes directly to **native Linux firmware / ACPI / EC interfaces**, hardware and BIOS settings stay **consistent across Windows and Linux dual-boot sessions**.
 
