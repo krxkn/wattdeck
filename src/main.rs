@@ -789,6 +789,70 @@ impl eframe::App for WattDeckApp {
                             }
                         }
 
+                        if self.snap.charge_in_battery_path.is_some() {
+                            row_divider(ui);
+                            let current = self
+                                .charge_in_battery_cached
+                                .or(self.snap.charge_in_battery_on);
+                            let desc = "Allow Always-On USB charging while on battery";
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(BiosAttr::ChargeInBattery.label())
+                                            .size(14.0)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    let sub = match current {
+                                        Some(true) => format!("{desc}: Enabled"),
+                                        Some(false) => format!("{desc}: Disabled"),
+                                        None if self.snap.charge_in_battery_readable => {
+                                            desc.to_string()
+                                        }
+                                        None => format!("{desc} (admin needed)"),
+                                    };
+                                    ui.label(RichText::new(sub).size(11.5).color(TEXT_MUTED));
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add_enabled_ui(!self.bios_busy, |ui| {
+                                            if let Some(on) = current {
+                                                let mut state = on;
+                                                if toggle_switch(ui, &mut state).changed() {
+                                                    self.run_bios_set(
+                                                        ctx,
+                                                        BiosAttr::ChargeInBattery,
+                                                        state,
+                                                    );
+                                                }
+                                            } else {
+                                                if ui.button("Off").clicked() {
+                                                    self.run_bios_set(
+                                                        ctx,
+                                                        BiosAttr::ChargeInBattery,
+                                                        false,
+                                                    );
+                                                }
+                                                if ui.button("On").clicked() {
+                                                    self.run_bios_set(
+                                                        ctx,
+                                                        BiosAttr::ChargeInBattery,
+                                                        true,
+                                                    );
+                                                }
+                                                if ui.button("Read").clicked() {
+                                                    self.run_bios_read(
+                                                        ctx,
+                                                        BiosAttr::ChargeInBattery,
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    },
+                                );
+                            });
+                        }
+
                         row_divider(ui);
                         if let Some(next) = toggle_row(
                             ui,
@@ -809,6 +873,25 @@ impl eframe::App for WattDeckApp {
                             }
                         }
 
+                        row_divider(ui);
+                        if let Some(next) = toggle_row(
+                            ui,
+                            "Disable Built-in Touchpad",
+                            "Disable touchpad at the kernel input level (all desktops)",
+                            self.snap.touchpad_disabled,
+                        ) {
+                            let paths = self.snap.touchpad_inhibit_paths.clone();
+                            let label = if next {
+                                "Touchpad disabled"
+                            } else {
+                                "Touchpad enabled"
+                            }
+                            .to_string();
+                            self.run_write(ctx, label, move || {
+                                hw::write_sysfs_batch(&paths, if next { "1" } else { "0" })
+                            });
+                        }
+
                         let bios_rows: Vec<(BiosAttr, &str, bool, Option<bool>, bool)> = vec![
                             (
                                 BiosAttr::FlipBoot,
@@ -816,14 +899,6 @@ impl eframe::App for WattDeckApp {
                                 self.snap.flip_boot_path.is_some(),
                                 self.flip_boot_cached.or(self.snap.flip_boot_on),
                                 self.snap.flip_boot_readable,
-                            ),
-                            (
-                                BiosAttr::ChargeInBattery,
-                                "Allow Always-On USB charging while on battery",
-                                self.snap.charge_in_battery_path.is_some(),
-                                self.charge_in_battery_cached
-                                    .or(self.snap.charge_in_battery_on),
-                                self.snap.charge_in_battery_readable,
                             ),
                             (
                                 BiosAttr::FoolProofFnCtrl,

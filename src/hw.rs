@@ -66,6 +66,8 @@ pub struct HwSnapshot {
     pub usb_charge_on: Option<bool>,
     pub camera_path: Option<PathBuf>,
     pub camera_on: Option<bool>,
+    pub touchpad_inhibit_paths: Vec<PathBuf>,
+    pub touchpad_disabled: Option<bool>,
     pub flip_boot_path: Option<PathBuf>,
     pub flip_boot_on: Option<bool>,
     pub flip_boot_readable: bool,
@@ -277,6 +279,73 @@ fn find_epp_paths() -> Vec<PathBuf> {
     out
 }
 
+fn find_touchpad_inhibit_paths() -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir("/sys/class/input") else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+
+    // First locate built-in touchpad input device(s) and group sibling nodes sharing the same parent HID device.
+    let mut parents = Vec::new();
+    let mut direct = Vec::new();
+    for p in &paths {
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.starts_with("input") {
+            continue;
+        }
+        let Some(name) = read_trimmed(&p.join("name")) else {
+            continue;
+        };
+        if !name.to_lowercase().contains("touchpad") {
+            continue;
+        }
+        let inhibit = p.join("inhibited");
+        if inhibit.is_file() {
+            direct.push(inhibit);
+            if let Ok(canon) = fs::canonicalize(p) {
+                if let Some(parent) = canon.parent() {
+                    if !parents.contains(&parent.to_path_buf()) {
+                        parents.push(parent.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+
+    if parents.is_empty() {
+        return direct;
+    }
+
+    let mut out = Vec::new();
+    for p in &paths {
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.starts_with("input") {
+            continue;
+        }
+        let inhibit = p.join("inhibited");
+        if !inhibit.is_file() {
+            continue;
+        }
+        if let Ok(canon) = fs::canonicalize(p) {
+            if let Some(parent) = canon.parent() {
+                if parents.iter().any(|par| par == parent) {
+                    out.push(inhibit);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        direct
+    } else {
+        out
+    }
+}
+
 fn find_tablet_switch() -> (Option<String>, Option<TabletState>) {
     let Ok(entries) = fs::read_dir("/sys/class/input") else {
         return (None, None);
@@ -447,6 +516,17 @@ pub fn collect_snapshot() -> HwSnapshot {
         .and_then(read_trimmed)
         .map(|v| v == "1");
 
+    let touchpad_inhibit_paths = find_touchpad_inhibit_paths();
+    let touchpad_disabled = if touchpad_inhibit_paths.is_empty() {
+        None
+    } else {
+        Some(
+            touchpad_inhibit_paths
+                .iter()
+                .any(|p| read_trimmed(p).as_deref() == Some("1")),
+        )
+    };
+
     let read_thinklmi_bool = |attr: &str| -> (Option<PathBuf>, Option<bool>, bool) {
         let p = PathBuf::from(format!(
             "/sys/class/firmware-attributes/thinklmi/attributes/{attr}/current_value"
@@ -497,6 +577,8 @@ pub fn collect_snapshot() -> HwSnapshot {
         usb_charge_on,
         camera_path,
         camera_on,
+        touchpad_inhibit_paths,
+        touchpad_disabled,
         flip_boot_path,
         flip_boot_on,
         flip_boot_readable,
@@ -684,6 +766,10 @@ KERNEL=="event*", SUBSYSTEM=="input", ATTRS{{name}}=="*Tablet Mode*", TAG+="uacc
 KERNEL=="event*", SUBSYSTEM=="input", ATTRS{{name}}=="*tablet mode*", TAG+="uaccess", MODE="0664", GROUP="{group}"
 KERNEL=="event*", SUBSYSTEM=="input", ATTRS{{name}}=="*tabletmode*", TAG+="uaccess", MODE="0664", GROUP="{group}"
 KERNEL=="event*", SUBSYSTEM=="input", ATTRS{{name}}=="*Tablet mode*", TAG+="uaccess", MODE="0664", GROUP="{group}"
+
+# Built-in touchpad inhibit toggle (works on all Wayland/X11 desktops)
+SUBSYSTEM=="input", KERNEL=="input*", ATTR{{name}}=="*Touchpad*", ACTION=="add|change", RUN+="/bin/sh -c 'for f in /sys%p/../input*/inhibited; do [ -e $f ] && chgrp {group} $f && chmod 0664 $f; done'"
+SUBSYSTEM=="input", KERNEL=="input*", ATTR{{name}}=="*touchpad*", ACTION=="add|change", RUN+="/bin/sh -c 'for f in /sys%p/../input*/inhibited; do [ -e $f ] && chgrp {group} $f && chmod 0664 $f; done'"
 
 # Allowlisted think-lmi firmware attributes (never boot/security settings)
 SUBSYSTEM=="firmware-attributes", ACTION=="add|change", RUN+="/bin/sh -c 'for a in FlipBoot ChargeInBattery FoolProofFnCtrl; do f=/sys/class/firmware-attributes/thinklmi/attributes/$a/current_value; [ -e $f ] && chgrp {group} $f && chmod 0664 $f; done'"
