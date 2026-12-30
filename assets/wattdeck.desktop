@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=WattDeck
+GenericName=Laptop Hardware and Power Control
+Comment=Lightweight battery, thermal, CPU, and hardware toggle utility
+Exec=wattdeck
+Icon=wattdeck
+StartupWMClass=wattdeck
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=battery;conservation;threshold;thermal;turbo;epp;keyboard;fnlock;laptop;

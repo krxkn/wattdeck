@@ -1,0 +1,84 @@
+{
+  "version": 1,
+  "system": "x86_64-linux",
+  "by-import": true,
+  "catalog": {
+    "channel": "nixos-unstable",
+    "release": "c4761e97a7a1",
+    "sha256": "08f1b6fbebbdfeb096b711fc74a97922c0d13f5c92e7e6455f258518b2e260bd"
+  },
+  "packages": {
+    "cargo": {
+      "name": "cargo-1.100.1",
+      "paths": [
+        "/nix/store/iqlnslasiklamy4r7i1wxm187b4z4lms-cargo-1.100.1"
+      ]
+    },
+    "gcc": {
+      "name": "gcc-wrapper-16.2.0",
+      "paths": [
+        "/nix/store/xpr2di452kmp3a60inpzr51drpfd9gxw-gcc-wrapper-16.2.0"
+      ]
+    },
+    "libGL": {
+      "name": "libglvnd-1.7.0",
+      "paths": [
+        "/nix/store/1bq72ylz0aky0aynrk9mwj1j60hr00fp-libglvnd-1.7.0"
+      ]
+    },
+    "libx11": {
+      "name": "libx11-1.8.14",
+      "paths": [
+        "/nix/store/jz4p1jinfydy6dw4zjbh8svwkg2kmblz-libx11-1.8.14"
+      ]
+    },
+    "libxcursor": {
+      "name": "libxcursor-1.2.3",
+      "paths": [
+        "/nix/store/0kca2wi3v1pxb8pmzf3c4j6pz46ih1h6-libxcursor-1.2.3"
+      ]
+    },
+    "libxi": {
+      "name": "libxi-1.8.4",
+      "paths": [
+        "/nix/store/h6ilp1wj6imdh0hxmhnk08n07zn5ikki-libxi-1.8.4"
+      ]
+    },
+    "libxkbcommon": {
+      "name": "libxkbcommon-1.13.2",
+      "paths": [
+        "/nix/store/gpahijnhkk3x2aw82b1jm3adnkhxsd8f-libxkbcommon-1.13.2"
+      ]
+    },
+    "libxrandr": {
+      "name": "libxrandr-1.5.5",
+      "paths": [
+        "/nix/store/8lxpb0k5rv5g7d9lhby9w9789pj44l2c-libxrandr-1.5.5"
+      ]
+    },
+    "patchelf": {
+      "name": "patchelf-0.19.3",
+      "paths": [
+        "/nix/store/51k7fzfb2zxcykqk83mmm0mflj09n1h0-patchelf-0.19.3"
+      ]
+    },
+    "pkg-config": {
+      "name": "pkg-config-wrapper-0.29.2",
+      "paths": [
+        "/nix/store/9q4yhs04ai1nvsndx8mhx3w0izg3v05p-pkg-config-wrapper-0.29.2"
+      ]
+    },
+    "rustc": {
+      "name": "rustc-wrapper-1.100.1",
+      "paths": [
+        "/nix/store/c46schzqhspi9mwzyr64xyn4blb6w67y-rustc-wrapper-1.100.1"
+      ]
+    },
+    "wayland": {
+      "name": "wayland-1.26.0",
+      "paths": [
+        "/nix/store/p3harsc1m037hbvvf37aqmlcm0mvjv25-wayland-1.26.0"
+      ]
+    }
+  }
+}

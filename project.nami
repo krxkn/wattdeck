@@ -1,0 +1,42 @@
+from nixpkgs import {
+	rustc
+	cargo
+	gcc
+	pkg-config
+	patchelf
+	wayland
+	libxkbcommon
+	libGL
+	libx11
+	libxcursor
+	libxi
+	libxrandr
+}
+
+project wattdeck {
+	packages {
+		rustc
+		cargo
+		gcc
+		pkg-config
+		patchelf
+		wayland
+		libxkbcommon
+		libGL
+		libx11
+		libxcursor
+		libxi
+		libxrandr
+	}
+	tasks {
+		build {
+			run "cargo build --release"
+		}
+		package {
+			run "sh scripts/package.sh"
+		}
+		dev {
+			run "cargo run"
+		}
+	}
+}
