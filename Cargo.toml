@@ -3,7 +3,7 @@ name = "wattdeck"
 version = "0.1.0"
 edition = "2021"
 description = "Lightweight cross-brand Linux laptop hardware, battery, and thermal control utility"
-license = "GPL-3.0-or-later"
+license = "MIT"
 
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
