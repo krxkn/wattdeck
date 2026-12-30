@@ -127,4 +127,4 @@ sh scripts/package.sh   # outputs dist/wattdeck-<version>-x86_64.tar.gz & .AppIm
 
 WattDeck is an independent open-source project and is **not affiliated with, endorsed by, or sponsored by Lenovo**. All trademarks belong to their respective owners. Use at your own risk.
 
-*Transparency note:* This project was developed with the help of an AI coding agent and has not yet undergone a full manual line-by-line review. The codebase is small and self-contained (`src/hw.rs` and `src/main.rs`) — contributions and code reviews are welcome, and you are encouraged to inspect it before enabling privileged `udev` rules.
+*AI-assistance note:* This project was developed with the help of an AI coding agent and has not yet undergone a full manual line-by-line review. The codebase is small and self-contained (`src/hw.rs` and `src/main.rs`) — contributions and code reviews are welcome, and you are encouraged to inspect it before enabling privileged `udev` rules.
