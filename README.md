@@ -85,15 +85,15 @@ WattDeck runs on standard distributions such as **Arch Linux**, **Fedora**, **Ub
 
 ### Option 1: AppImage (recommended)
 ```sh
-chmod +x wattdeck-0.1.0-x86_64.AppImage
-./wattdeck-0.1.0-x86_64.AppImage
+chmod +x wattdeck-0.1.1-x86_64.AppImage
+./wattdeck-0.1.1-x86_64.AppImage
 ```
 *(If FUSE isn't installed on your system, run with `--appimage-extract-and-run`.)*
 
 ### Option 2: Portable `.tar.gz`
 ```sh
-tar -xzf wattdeck-0.1.0-x86_64.tar.gz
-cd wattdeck-0.1.0-x86_64
+tar -xzf wattdeck-0.1.1-x86_64.tar.gz
+cd wattdeck-0.1.1-x86_64
 chmod +x wattdeck
 ./wattdeck
 ```

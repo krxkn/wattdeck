@@ -330,6 +330,8 @@ fn pretty_label(s: &str) -> String {
         "balance_power" => "Bal-Power".to_string(),
         "balance_performance" => "Bal-Perf".to_string(),
         "power" => "Power Saver".to_string(),
+        "Fast" => "Rapid Charge".to_string(),
+        "Long_Life" => "Long Life".to_string(),
         other => other.replace('_', " "),
     }
 }
@@ -582,11 +584,24 @@ impl eframe::App for WattDeckApp {
                                     &self.snap.battery.charge_type_choices,
                                     self.snap.battery.charge_type_active.as_deref(),
                                 ) {
-                                    let label = format!("Charge mode: {choice}");
+                                    let label = format!("Charge mode: {}", pretty_label(&choice));
                                     self.run_write(ctx, label, move || {
                                         hw::write_sysfs(&path, &choice)
                                     });
                                 }
+                                let has_fast = self
+                                    .snap
+                                    .battery
+                                    .charge_type_choices
+                                    .iter()
+                                    .any(|c| c.eq_ignore_ascii_case("fast"));
+                                ui.add_space(2.0);
+                                let hint = if has_fast {
+                                    "Rapid Charge and Long Life are mutually exclusive on firmware."
+                                } else {
+                                    "Rapid Charge (Fast) is not advertised by this kernel/EC in charge_types."
+                                };
+                                ui.label(RichText::new(hint).size(11.0).color(TEXT_MUTED));
                             }
                         }
 

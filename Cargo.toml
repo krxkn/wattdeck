@@ -1,6 +1,6 @@
 [package]
 name = "wattdeck"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Lightweight cross-brand Linux laptop hardware, battery, and thermal control utility"
 license = "MIT"
